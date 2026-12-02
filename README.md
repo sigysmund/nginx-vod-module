@@ -89,9 +89,10 @@ However, some optional features of this module depend on additional packages. Th
 during `configure` - if a package is missing, the respective feature will be disabled.
 
 The optional features are:
-1. Thumbnail capture & volume map - depend on ffmpeg (3.0 or newer)
-2. Audio filtering (for changing playback rate / gain) - depends on ffmpeg (3.0 or newer) and also on libfdk_aac.
-	Due to licensing issues, libfdk_aac is not built into kaltura ffmpeg packages
+1. Thumbnail capture & volume map - depend on ffmpeg (3.0 or newer, including 9.x)
+2. Audio filtering (for changing playback rate / gain) - depends on ffmpeg (3.0 or newer, including 9.x).
+	libfdk_aac is used when it is present. Otherwise the native aac encoder is used.
+	Due to licensing issues, libfdk_aac is not built into Debian or kaltura ffmpeg packages
 3. Encryption / decryption (DRM / HLS AES) - depends on openssl
 4. DFXP captions - depends on libxml2
 5. UTF-16 encoded SRT files - depends on iconv

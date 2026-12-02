@@ -6,6 +6,7 @@
 #if (VOD_HAVE_LIB_SW_SCALE)
 #include <libswscale/swscale.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
 #endif // VOD_HAVE_LIB_SW_SCALE
 
 // typedefs
@@ -107,10 +108,14 @@ thumb_grabber_free_state(void* context)
 		av_freep(state->resize_buffer);
 	}
 	av_frame_free(&state->decoded_frame);
-	avcodec_close(state->encoder);
-	av_free(state->encoder);
-	avcodec_close(state->decoder);
-	av_free(state->decoder);
+	avcodec_free_context(&state->encoder);
+	// extradata points at request-pool memory. avcodec_free_context() would free() it.
+	if (state->decoder != NULL)
+	{
+		state->decoder->extradata = NULL;
+		state->decoder->extradata_size = 0;
+	}
+	avcodec_free_context(&state->decoder);
 }
 
 static vod_status_t
@@ -175,7 +180,9 @@ thumb_grabber_init_encoder(
 	encoder->width = width;
 	encoder->height = height;
 	encoder->time_base = (AVRational){ 1, 1 };
-	encoder->pix_fmt = AV_PIX_FMT_YUVJ420P;
+	// YUVJ420P is deprecated. JPEG range keeps the previous full-range MJPEG output.
+	encoder->pix_fmt = AV_PIX_FMT_YUV420P;
+	encoder->color_range = AVCOL_RANGE_JPEG;
 
 	avrc = avcodec_open2(encoder, encoder_codec, NULL);
 	if (avrc < 0)
@@ -573,6 +580,37 @@ thumb_grabber_decode_frame(thumb_grabber_state_t* state, u_char* buffer)
 	return VOD_OK;
 }
 
+static enum AVPixelFormat
+thumb_grabber_jpeg_range_pix_fmt(enum AVPixelFormat pix_fmt)
+{
+	switch (pix_fmt)
+	{
+	case AV_PIX_FMT_YUVJ420P:
+		return AV_PIX_FMT_YUV420P;
+
+	case AV_PIX_FMT_YUVJ422P:
+		return AV_PIX_FMT_YUV422P;
+
+	case AV_PIX_FMT_YUVJ444P:
+		return AV_PIX_FMT_YUV444P;
+
+	default:
+		return pix_fmt;
+	}
+}
+
+static void
+thumb_grabber_normalize_pix_fmt(AVFrame* frame)
+{
+	enum AVPixelFormat pix_fmt = thumb_grabber_jpeg_range_pix_fmt(frame->format);
+
+	if (pix_fmt != frame->format)
+	{
+		frame->format = pix_fmt;
+		frame->color_range = AVCOL_RANGE_JPEG;
+	}
+}
+
 #if (VOD_HAVE_LIB_SW_SCALE)
 static vod_status_t
 thumb_grabber_resize_frame(thumb_grabber_state_t* state)
@@ -594,16 +632,37 @@ thumb_grabber_resize_frame(thumb_grabber_state_t* state)
 
 	output_frame->width = state->encoder->width;
 	output_frame->height = state->encoder->height;
-	output_frame->format = AV_PIX_FMT_YUV420P;
+	output_frame->format = state->encoder->pix_fmt;
+	output_frame->color_range = state->encoder->color_range;
 
-	sws_ctx = sws_getContext(
-		input_frame->width, input_frame->height, input_frame->format,
-		output_frame->width, output_frame->height, output_frame->format,
-		SWS_BICUBIC, NULL, NULL, NULL);
+	sws_ctx = sws_alloc_context();
 	if (sws_ctx == NULL)
 	{
 		vod_log_error(VOD_LOG_ERR, state->request_context->log, 0,
-			"thumb_grabber_resize_frame: sws_getContext failed");
+			"thumb_grabber_resize_frame: sws_alloc_context failed");
+		rc = VOD_ALLOC_FAILED;
+		goto end;
+	}
+
+	av_opt_set_int(sws_ctx, "srcw", input_frame->width, 0);
+	av_opt_set_int(sws_ctx, "srch", input_frame->height, 0);
+	av_opt_set_int(sws_ctx, "src_format", input_frame->format, 0);
+	av_opt_set_int(sws_ctx, "src_range", input_frame->color_range == AVCOL_RANGE_JPEG, 0);
+	av_opt_set_int(sws_ctx, "dstw", output_frame->width, 0);
+	av_opt_set_int(sws_ctx, "dsth", output_frame->height, 0);
+	av_opt_set_int(sws_ctx, "dst_format", output_frame->format, 0);
+	av_opt_set_int(sws_ctx, "dst_range", output_frame->color_range == AVCOL_RANGE_JPEG, 0);
+#if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(8, 10, 100)
+	av_opt_set_int(sws_ctx, "sws_flags", SWS_BICUBIC, 0);
+#else
+	av_opt_set_int(sws_ctx, "flags", SWS_BICUBIC, 0);
+#endif
+
+	avrc = sws_init_context(sws_ctx, NULL, NULL);
+	if (avrc < 0)
+	{
+		vod_log_error(VOD_LOG_ERR, state->request_context->log, 0,
+			"thumb_grabber_resize_frame: sws_init_context failed %d", avrc);
 		rc = VOD_UNEXPECTED;
 		goto end;
 	}
@@ -659,6 +718,8 @@ thumb_grabber_write_frame(thumb_grabber_state_t* state)
 			"thumb_grabber_write_frame: no frames were decoded");
 		return VOD_UNEXPECTED;
 	}
+
+	thumb_grabber_normalize_pix_fmt(state->decoded_frame);
 
 #if (VOD_HAVE_LIB_SW_SCALE)
 	if (state->encoder->width != state->decoded_frame->width ||

@@ -21,9 +21,21 @@
 #define INPUT_FILTER_NAME ("in")
 #define OUTPUT_FILTER_NAME ("out")
 
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+#define BUFFERSINK_PARAM_SAMPLE_FORMATS ("sample_formats")
+#define BUFFERSINK_PARAM_CHANNEL_LAYOUTS ("channel_layouts")
+#define BUFFERSINK_PARAM_SAMPLE_RATES ("samplerates")
+#else
 #define BUFFERSINK_PARAM_SAMPLE_FORMATS ("sample_fmts")
 #define BUFFERSINK_PARAM_CHANNEL_LAYOUTS ("channel_layouts")
 #define BUFFERSINK_PARAM_SAMPLE_RATES ("sample_rates")
+#endif
+
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 23, 100)
+#define audio_filter_frame_channels(frame) ((frame)->ch_layout.nb_channels)
+#else
+#define audio_filter_frame_channels(frame) ((frame)->channels)
+#endif
 
 // uncomment to save intermediate streams to temporary files
 /*
@@ -370,9 +382,8 @@ audio_filter_init_sink(
 	AVFilterInOut** inputs)
 {
 	AVFilterInOut* input_link;
-	enum AVSampleFormat out_sample_fmts[2];
-	int64_t out_channel_layouts[2];
-	int out_sample_rates[2];
+	enum AVSampleFormat out_sample_fmt;
+	int out_sample_rate;
 	int avrc;
 
 	// Note: matching the output to some reference track, may need to change in the future
@@ -394,50 +405,118 @@ audio_filter_init_sink(
 	}
 
 	// configure the buffer sink
-	out_sample_fmts[0] = sink->encoder->format;
-	out_sample_fmts[1] = -1;
-	avrc = av_opt_set_int_list(
-		sink->buffer_sink,
-		BUFFERSINK_PARAM_SAMPLE_FORMATS,
-		out_sample_fmts,
-		-1,
-		AV_OPT_SEARCH_CHILDREN);
-	if (avrc < 0)
+	out_sample_fmt = sink->encoder->format;
+	out_sample_rate = sample_rate;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
 	{
-		vod_log_error(VOD_LOG_ERR, request_context->log, 0,
-			"audio_filter_init_sink: av_opt_set_int_list(sample formats) failed %d", avrc);
-		return VOD_UNEXPECTED;
-	}
+		AVChannelLayout out_channel_layout = { 0 };
 
-	out_channel_layouts[0] = channel_layout;
-	out_channel_layouts[1] = -1;
-	avrc = av_opt_set_int_list(
-		sink->buffer_sink,
-		BUFFERSINK_PARAM_CHANNEL_LAYOUTS,
-		out_channel_layouts,
-		-1,
-		AV_OPT_SEARCH_CHILDREN);
-	if (avrc < 0)
-	{
-		vod_log_error(VOD_LOG_ERR, request_context->log, 0,
-			"audio_filter_init_sink: av_opt_set_int_list(channel layouts) failed %d", avrc);
-		return VOD_UNEXPECTED;
-	}
+		avrc = av_opt_set_array(
+			sink->buffer_sink,
+			BUFFERSINK_PARAM_SAMPLE_FORMATS,
+			AV_OPT_SEARCH_CHILDREN,
+			0,
+			1,
+			AV_OPT_TYPE_SAMPLE_FMT,
+			&out_sample_fmt);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_opt_set_array(sample formats) failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
 
-	out_sample_rates[0] = sample_rate;
-	out_sample_rates[1] = -1;
-	avrc = av_opt_set_int_list(
-		sink->buffer_sink,
-		BUFFERSINK_PARAM_SAMPLE_RATES,
-		out_sample_rates,
-		-1,
-		AV_OPT_SEARCH_CHILDREN);
-	if (avrc < 0)
-	{
-		vod_log_error(VOD_LOG_ERR, request_context->log, 0,
-			"audio_filter_init_sink: av_opt_set_int_list(sample rates) failed %d", avrc);
-		return VOD_UNEXPECTED;
+		avrc = av_channel_layout_from_mask(&out_channel_layout, channel_layout);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_channel_layout_from_mask failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
+
+		avrc = av_opt_set_array(
+			sink->buffer_sink,
+			BUFFERSINK_PARAM_CHANNEL_LAYOUTS,
+			AV_OPT_SEARCH_CHILDREN,
+			0,
+			1,
+			AV_OPT_TYPE_CHLAYOUT,
+			&out_channel_layout);
+		av_channel_layout_uninit(&out_channel_layout);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_opt_set_array(channel layouts) failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
+
+		avrc = av_opt_set_array(
+			sink->buffer_sink,
+			BUFFERSINK_PARAM_SAMPLE_RATES,
+			AV_OPT_SEARCH_CHILDREN,
+			0,
+			1,
+			AV_OPT_TYPE_INT,
+			&out_sample_rate);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_opt_set_array(sample rates) failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
 	}
+#else
+	{
+		enum AVSampleFormat out_sample_fmts[2];
+		int64_t out_channel_layouts[2];
+		int out_sample_rates[2];
+
+		out_sample_fmts[0] = out_sample_fmt;
+		out_sample_fmts[1] = -1;
+		avrc = av_opt_set_int_list(
+			sink->buffer_sink,
+			BUFFERSINK_PARAM_SAMPLE_FORMATS,
+			out_sample_fmts,
+			-1,
+			AV_OPT_SEARCH_CHILDREN);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_opt_set_int_list(sample formats) failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
+
+		out_channel_layouts[0] = channel_layout;
+		out_channel_layouts[1] = -1;
+		avrc = av_opt_set_int_list(
+			sink->buffer_sink,
+			BUFFERSINK_PARAM_CHANNEL_LAYOUTS,
+			out_channel_layouts,
+			-1,
+			AV_OPT_SEARCH_CHILDREN);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_opt_set_int_list(channel layouts) failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
+
+		out_sample_rates[0] = out_sample_rate;
+		out_sample_rates[1] = -1;
+		avrc = av_opt_set_int_list(
+			sink->buffer_sink,
+			BUFFERSINK_PARAM_SAMPLE_RATES,
+			out_sample_rates,
+			-1,
+			AV_OPT_SEARCH_CHILDREN);
+		if (avrc < 0)
+		{
+			vod_log_error(VOD_LOG_ERR, request_context->log, 0,
+				"audio_filter_init_sink: av_opt_set_int_list(sample rates) failed %d", avrc);
+			return VOD_UNEXPECTED;
+		}
+	}
+#endif
 
 	// add to the inputs list
 	input_link = avfilter_inout_alloc();
@@ -968,7 +1047,7 @@ audio_filter_read_filter_sink(audio_filter_state_t* state)
 #ifdef AUDIO_FILTER_DEBUG
 		data_size = av_samples_get_buffer_size(
 			NULL,
-			state->filtered_frame->channels,
+			audio_filter_frame_channels(state->filtered_frame),
 			state->filtered_frame->nb_samples,
 			state->filtered_frame->format,
 			1);
@@ -995,8 +1074,8 @@ audio_filter_process_frame(audio_filter_state_t* state, AVFrame* frame)
 	size_t data_size;
 
 	data_size = av_samples_get_buffer_size(
-		NULL, 
-		frame->channels,
+		NULL,
+		audio_filter_frame_channels(frame),
 		frame->nb_samples,
 		frame->format,
 		1);
